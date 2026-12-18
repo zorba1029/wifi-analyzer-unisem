@@ -23,6 +23,19 @@ collector-stations ──┬─▶ Kafka B (topic-analyzer-trial)   ──▶ Co
                           MonthlyJob (Quartz)          ──▶ station_stats_monthly, flows_stats_monthly
 ```
 
+### All projects
+
+The system consists of the following four projects.
+
+| # | Project | Technology | Role | GitHub |
+|---|---|---|---|---|
+| 1 | http-receiver | Node.js · Express | Receives sensor events over HTTP and produces them to Kafka | [zorba1029/wifi-receiver-unisem](https://github.com/zorba1029/wifi-receiver-unisem) |
+| 2 | collector-stations | Scala · Akka · Redis | Splits, enriches and de-duplicates the records, then produces them to Kafka | [zorba1029/wifi-collector-unisem](https://github.com/zorba1029/wifi-collector-unisem) |
+| 3 | **analyzer** (this project) | Scala · Akka · Quartz | Computes visit and flow statistics and stores the results in the database | [zorba1029/wifi-analyzer-unisem](https://github.com/zorba1029/wifi-analyzer-unisem) |
+| 4 | api-server | Scala · Akka HTTP | Receives sensor status reports and serves the sensor-to-station mapping | [zorba1029/wifi-api-server-unisem](https://github.com/zorba1029/wifi-api-server-unisem) |
+
+Data flows through 1 → 2 → 3; 4 is a support server for sensor status reports and the mapping.
+
 ## Tech stack
 
 Scala 2.12.6, sbt 1.1.5, Akka 2.5.11, kafka-clients 1.0.0, HikariCP 2.7.5, Quartz 2.2.1, circe 0.9.3, MySQL Connector/J and MariaDB Connector/J, Logback.
