@@ -152,6 +152,33 @@ Kafka 브로커는 수집용(A, 포트 9092)과 분석용(B, 포트 9093)으로 
 4. **http-receiver의 미사용 코드.** `wifi.data.controller.js` 1,843줄 중 약 280줄만 이 시스템의 코드이고, 나머지는 다른 프로젝트(PacketCyber)의 조회 함수로 라우터에 연결되어 있지 않다.
 5. **설정 파일에 DB 계정 비밀번호가 평문으로 포함되어 있다.** 저장소를 공유하기 전에 분리가 필요하다.
 
+### 4.3 시스템 전체 실행 절차
+
+아래 순서는 각 프로그램이 시작할 때 필요로 하는 것에서 정해진다. 코드와 설정을 근거로 정리한 것이며 실제로 실행해 확인하지는 않았다.
+
+| 순서 | 시작하거나 준비할 것 | 이유 |
+|---|---|---|
+| 1 | Kafka A(:9092)와 `topic-wifi-data-trial`, Kafka B(:9093)와 `topic-analyzer-trial`, `topic-device-log-trial` | 소비하는 액터마다 `KafkaConsumer`를 하나씩 가지므로, 모든 액터가 일을 받으려면 토픽의 파티션 수가 액터 풀 크기(각각 10, 10, 5) 이상이어야 한다 |
+| 2 | Redis(localhost) | collector의 중복 판정에 사용한다 |
+| 3 | MySQL/MariaDB: `metro_istanbul`의 `SENSOR`, `STATION`, `SensorStatus`, `statusReport`, `ISTB1`의 `ISTB2` | 이 테이블들은 어느 프로그램도 생성하지 않는다. 통계 테이블은 analyzer가 생성한다 |
+| 4 | api-server(:9000) | collector는 센서-역 매핑이 없는 동안 모든 메시지를 버린다 |
+| 5 | collector-stations | 1, 2, 4가 필요하다 |
+| 6 | analyzer | 1, 3이 필요하다. 시작 시점에 collector에 의존하지 않는다 |
+| 7 | http-receiver(:8080) | 뒤 단계가 준비된 뒤에 센서 이벤트를 받도록 마지막에 시작한다 |
+
+analyzer README의 토픽 생성 명령은 `topic-analyzer-trial`을 파티션 5개, `topic-device-log-trial`을 파티션 3개로 만든다. 이 값으로는 `ConsumerActor` 10개 중 5개, `LogProcessActor` 5개 중 3개만 파티션을 배정받는다.
+
+입구에 보내는 시험 요청은 다음과 같다.
+
+```bash
+curl -X POST http://localhost:8080/EventReceiver -H 'Content-Type: application/json' -d '{"SSID":"2804","EVENTS":[{"MAC":"AA:BB:CC:DD:EE:FF","RSSI":-59,"DSSTATUS":1}],"version":"S200-S"}'
+```
+
+- 센서 ID(`SSID`)가 `SENSOR` 테이블에 있어야 한다. 없으면 collector가 메시지를 버린다.
+- 로그 경로: 센서 종별이 `P` 또는 `T`이면 약 5초 안에 `ISTB1.ISTB2`에 레코드가 들어간다.
+- 통계 경로: 같은 MAC을 같은 역의 `T` 센서와 `P` 센서가 5분 안에 각각 보고해야 한다. 두 번째 요청에서 `station_stats_hourly`가 증가한다.
+- 4.2절의 시간 보정 값이 서버 시간대와 맞지 않으면 로그 경로의 레코드가 모두 버려진다.
+
 ## 5. 이 프로젝트 상세: analyzer
 
 analyzer는 Kafka B의 두 토픽을 소비해 최종 결과를 DB에 저장한다. 하나의 프로세스 안에서 통계 계산, 원본 로그 적재, 테이블 파티션 관리, 월간 집계의 네 가지 일을 수행한다.
@@ -172,6 +199,25 @@ analyzer는 Kafka B의 두 토픽을 소비해 최종 결과를 DB에 저장한�
 | `db/DeviceLogDBSource.scala` | `ISTB1` 풀(설정 블록 `DeviceLogDB`) |
 
 ### 5.2 실행 단위
+
+![analyzer 액터 구조](docs/images/actors-ko.svg)
+
+```
+ Kafka B (:9093)                       analyzer 프로세스 (Akka ActorSystem)                       MySQL/MariaDB
+
+ topic-analyzer-trial    ── poll ──▶  ConsumerActor (×10)       ── 방문 +1, 이동 +1 ──────▶  metro_istanbul
+                                                                                                global_dev_tbl
+ Akka 스케줄러 (1시간)   ─────────▶  DailyScheduleActor (×1)    ── 파티션 추가·삭제 ──────▶    station_stats_hourly
+                                                                                                flows_stats_hourly
+
+ topic-device-log-trial  ── poll ──▶  LogProcessActor (×5)      ── 벌크 INSERT ───────────▶  ISTB1.ISTB2
+
+ Quartz cron (5분)       ─────────▶  MonthlyJob (×1, Quartz 잡)  ── 지난달 합계 ──────────▶  metro_istanbul
+                                                                                                station_stats_monthly
+                                                                                                flows_stats_monthly
+```
+
+`ConsumerActor`와 `LogProcessActor`는 각각 `RoundRobinPool`이며, 풀 안의 액터마다 `KafkaConsumer`를 하나씩 가진다. `MonthlyJob`은 액터가 아니라 Quartz 잡이다.
 
 | 단위 | 개수 | 주기 | 대상 |
 |---|---|---|---|
@@ -252,3 +298,84 @@ java -Dconfig.file=application.conf -Xmx1g -Dlogback.configurationFile=./logback
 4. **로그 일괄 INSERT는 한 건이라도 실패하면 묶음 전체가 버려진다.** `ISTB2`의 기본 키가 (SensorId, Mac, TimeNow)이므로 중복 한 건, 또는 숫자가 아닌 센서 ID 한 건으로 최대 1,000건이 유실된다.
 5. 조회와 INSERT가 `PARTITION (pYYYY_MM_DD)`를 명시하므로, 레코드 날짜가 오늘·내일 범위를 벗어나면(시각 보정 오류, 지연 도착) SQL 오류로 버려진다.
 6. `scripts/run-analyzer.sh`는 `nohup Dconfig.file=...`로 되어 있어 `java -`가 빠져 있고, JAR 이름도 `assemblyJarName`(`metrobus-analyzer.jar`)과 다르다.
+
+### 5.9 데이터 형식
+
+**입력.** 두 토픽 모두 collector의 `DeviceRecord`를 JSON으로 실어 보낸다. 통계 경로는 이를 `DeviceRecord`로(`stationName`은 없으며 무시된다), 로그 경로는 `DeviceLogRecord`로 디코딩한다.
+
+```scala
+case class DeviceRecord(sensorID: String, sensorType: String, stationID: String, deviceID: String,
+                        power: Int, dsStatus: Int, datetime: String)
+case class DeviceLogRecord(sensorID: String, sensorType: String, stationID: String, stationName: Option[String] = None,
+                           deviceID: String, power: Int, dsStatus: Int, datetime: String)
+```
+
+**analyzer가 생성하는 테이블** (`metro_istanbul`. 일 단위 테이블 세 개는 날짜 컬럼 기준 `RANGE COLUMNS` 파티션도 가진다).
+
+```sql
+CREATE TABLE global_dev_tbl (
+  dev_id         VARCHAR(40) NOT NULL,   -- 디바이스 ID
+  start_date     DATE        NOT NULL,   -- 레코드의 날짜 (파티션 컬럼)
+  last_datetime  DATETIME    NOT NULL,   -- 마지막 검지 시각
+  station_id     VARCHAR(32) NOT NULL,   -- 마지막 역
+  PRIMARY KEY (dev_id, start_date)
+) ENGINE=InnoDB;
+
+CREATE TABLE station_stats_hourly (
+  station_id  VARCHAR(32) NOT NULL,
+  stat_date   DATE        NOT NULL,      -- 파티션 컬럼
+  hour_00 … hour_23  INT NULL DEFAULT 0,   -- 시간대별 24개 컬럼
+  PRIMARY KEY (station_id, stat_date)
+) ENGINE=InnoDB;
+
+CREATE TABLE flows_stats_hourly (
+  src_station_id  VARCHAR(32) NOT NULL,
+  dst_station_id  VARCHAR(32) NOT NULL,
+  stat_date       DATE        NOT NULL,  -- 파티션 컬럼
+  hour_00 … hour_23  INT NULL DEFAULT 0,   -- 시간대별 24개 컬럼
+  PRIMARY KEY (src_station_id, dst_station_id, stat_date)
+) ENGINE=InnoDB;
+
+CREATE TABLE station_stats_monthly (
+  station_id  VARCHAR(32) NOT NULL,
+  stat_date   DATE        NOT NULL,
+  count       INT NULL DEFAULT 0,
+  PRIMARY KEY (station_id, stat_date)
+) ENGINE=InnoDB;
+
+CREATE TABLE flows_stats_monthly (
+  src_station_id  VARCHAR(32) NOT NULL,
+  dst_station_id  VARCHAR(32) NOT NULL,
+  stat_date       DATE        NOT NULL,
+  count           INT NULL DEFAULT 0,
+  PRIMARY KEY (src_station_id, dst_station_id, stat_date)
+) ENGINE=InnoDB;
+```
+
+**미리 있어야 하는 테이블** (`ISTB1.ISTB2`, `LogProcessActor.scala`의 주석 기준).
+
+| 컬럼 | 타입 | 키 | 채우는 값 |
+|---|---|---|---|
+| `SensorId` | `int(3)` | 기본 키 | `sensorID` |
+| `Mac` | `varchar(32)` | 기본 키 | `deviceID` |
+| `Rssi` | `tinyint(3)` | | `power` |
+| `TimeNow` | `datetime` | 기본 키 | `datetime` |
+
+### 5.10 코드에 쓰인 함수형 프로그래밍
+
+| 기법 | 위치 | 역할 |
+|---|---|---|
+| 메시지와 행을 불변 `case class`로 표현 | `messages/Messages.scala`, `common/DBRecords.scala` | Kafka 레코드(`DeviceRecord`), 걸러낸 레코드(`FilteredDeviceRecord`), DB 행(`DBDeviceRecord`)이 서로 다른 불변 타입이다 |
+| 실패를 `Either`로 표현 | `decode[DeviceRecord](body) match { case Right(..) / case Left(..) }` | 디코딩할 수 없는 레코드는 예외 없이 로그만 남기고 건너뛴다 |
+| "행 없음"을 `Option`으로 표현 | `getDBRecord(conn, record): Option[DBDeviceRecord]` | 5.3절의 규칙 표는 `Some(dbRecord)` / `None`에 대한 패턴 매칭 하나에서 시작한다 |
+| `receive`의 패턴 매칭 | `ConsumerActor`, `LogProcessActor`, `DailyScheduleActor` | 각 액터는 메시지를 받아 동작을 정하는 함수이다 |
+
+```scala
+// ConsumerActor: 방문·이동 규칙의 첫 분기
+getDBRecord(conn, record) match {
+  case Some(dbRecord) => // 같은 역 또는 다른 역 -> 통계 갱신
+  case None           => // 오늘 첫 검지 -> 디바이스 등록, 방문 +1
+}
+```
+
+위 코드는 실제 코드를 줄여 쓴 것이다. DB를 다루는 코드 자체는 명령형 JDBC이다. PreparedStatement를 직접 쓰고, `getDBRecord`에는 조기 `return`이 있으며, `LogProcessActor`는 로그 레코드를 변경 가능한 버퍼에 모은다. 조회 후 갱신하는 순서도 트랜잭션으로 묶여 있지 않다(5.8절 3번).

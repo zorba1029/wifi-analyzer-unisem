@@ -152,6 +152,33 @@ Through the `/StatusReport` reply, the values in the `SensorStatus` table remote
 4. **Unused code in the http-receiver.** Of the 1,843 lines in `wifi.data.controller.js`, only about 280 belong to this system; the rest are query functions from another project (PacketCyber) that are not wired to the router.
 5. **The configuration files contain database account passwords in plain text.** They need to be separated out before the repository is shared.
 
+### 4.3 Running the whole system
+
+The order below follows from what each program needs when it starts. It is derived from the code and configuration and has not been run.
+
+| Step | What to start or prepare | Reason |
+|---|---|---|
+| 1 | Kafka A (:9092) with `topic-wifi-data-trial`; Kafka B (:9093) with `topic-analyzer-trial` and `topic-device-log-trial` | Every consuming actor owns one `KafkaConsumer`, so a topic needs at least as many partitions as its actor pool (10, 10 and 5 respectively) for every actor to receive work |
+| 2 | Redis (localhost) | Duplicate detection in the collector |
+| 3 | MySQL/MariaDB: `SENSOR`, `STATION`, `SensorStatus`, `statusReport` in `metro_istanbul`; `ISTB2` in `ISTB1` | No program creates these tables. The statistics tables are created by the analyzer |
+| 4 | api-server (:9000) | The collector discards every message while it has no sensor-to-station mapping |
+| 5 | collector-stations | Needs steps 1, 2 and 4 |
+| 6 | analyzer | Needs steps 1 and 3. It does not depend on the collector at start-up |
+| 7 | http-receiver (:8080) | Started last, so that sensor events are accepted only when the later stages are ready |
+
+The topic-creation commands in the analyzer README create `topic-analyzer-trial` with 5 partitions and `topic-device-log-trial` with 3. With those values only 5 of the 10 `ConsumerActor`s and 3 of the 5 `LogProcessActor`s are assigned a partition.
+
+A test request to the entry point looks like this.
+
+```bash
+curl -X POST http://localhost:8080/EventReceiver -H 'Content-Type: application/json' -d '{"SSID":"2804","EVENTS":[{"MAC":"AA:BB:CC:DD:EE:FF","RSSI":-59,"DSSTATUS":1}],"version":"S200-S"}'
+```
+
+- The sensor ID (`SSID`) must exist in the `SENSOR` table; otherwise the collector discards the message.
+- Log path: if the sensor type is `P` or `T`, the record is inserted into `ISTB1.ISTB2` within about 5 seconds.
+- Statistics path: the same MAC must be reported by a `T` sensor and a `P` sensor of the same station within 5 minutes. The second request then increases `station_stats_hourly`.
+- If the time corrections in section 4.2 do not match the server time zone, the log path discards every record.
+
 ## 5. This project in detail: analyzer
 
 The analyzer consumes the two topics of Kafka B and stores the final results in the database. Within one process it does four things: statistics computation, raw-log storage, table-partition management and monthly aggregation.
@@ -172,6 +199,25 @@ The analyzer consumes the two topics of Kafka B and stores the final results in 
 | `db/DeviceLogDBSource.scala` | Pool for `ISTB1` (configuration block `DeviceLogDB`) |
 
 ### 5.2 Execution units
+
+![analyzer actor structure](docs/images/actors.svg)
+
+```
+ Kafka B (:9093)                       analyzer process (Akka ActorSystem)                        MySQL/MariaDB
+
+ topic-analyzer-trial    ── poll ──▶  ConsumerActor (×10)       ── visit +1, flow +1 ─────▶  metro_istanbul
+                                                                                                global_dev_tbl
+ Akka scheduler (1 h)    ─────────▶  DailyScheduleActor (×1)    ── add/drop partitions ───▶    station_stats_hourly
+                                                                                                flows_stats_hourly
+
+ topic-device-log-trial  ── poll ──▶  LogProcessActor (×5)      ── bulk INSERT ───────────▶  ISTB1.ISTB2
+
+ Quartz cron (5 min)     ─────────▶  MonthlyJob (×1, Quartz job) ── last month's totals ──▶  metro_istanbul
+                                                                                                station_stats_monthly
+                                                                                                flows_stats_monthly
+```
+
+`ConsumerActor` and `LogProcessActor` are each a `RoundRobinPool`, and every actor in a pool owns one `KafkaConsumer`. `MonthlyJob` is a Quartz job, not an actor.
 
 | Unit | Count | Schedule | Target |
 |---|---|---|---|
@@ -252,3 +298,84 @@ The topic-creation commands and prerequisites are in `README.md`. The `STATION` 
 4. **If a single row of a bulk log INSERT fails, the whole batch is discarded.** The primary key of `ISTB2` is (SensorId, Mac, TimeNow), so one duplicate, or one non-numeric sensor ID, loses up to 1,000 records.
 5. The lookup and the INSERT name `PARTITION (pYYYY_MM_DD)` explicitly, so a record whose date is outside today/tomorrow (time-correction error, late arrival) is discarded with an SQL error.
 6. `scripts/run-analyzer.sh` reads `nohup Dconfig.file=...`, with `java -` missing, and its JAR name also differs from `assemblyJarName` (`metrobus-analyzer.jar`).
+
+### 5.9 Data formats
+
+**Input.** Both topics carry the JSON form of the collector's `DeviceRecord`. The statistics path decodes it into `DeviceRecord` (without `stationName`, which is ignored) and the log path into `DeviceLogRecord`.
+
+```scala
+case class DeviceRecord(sensorID: String, sensorType: String, stationID: String, deviceID: String,
+                        power: Int, dsStatus: Int, datetime: String)
+case class DeviceLogRecord(sensorID: String, sensorType: String, stationID: String, stationName: Option[String] = None,
+                           deviceID: String, power: Int, dsStatus: Int, datetime: String)
+```
+
+**Tables created by the analyzer** (`metro_istanbul`; the three daily tables are also partitioned by `RANGE COLUMNS` on their date column).
+
+```sql
+CREATE TABLE global_dev_tbl (
+  dev_id         VARCHAR(40) NOT NULL,   -- device ID
+  start_date     DATE        NOT NULL,   -- day of the record (partition column)
+  last_datetime  DATETIME    NOT NULL,   -- last detection time
+  station_id     VARCHAR(32) NOT NULL,   -- last station
+  PRIMARY KEY (dev_id, start_date)
+) ENGINE=InnoDB;
+
+CREATE TABLE station_stats_hourly (
+  station_id  VARCHAR(32) NOT NULL,
+  stat_date   DATE        NOT NULL,      -- partition column
+  hour_00 … hour_23  INT NULL DEFAULT 0,   -- 24 columns, one per hour
+  PRIMARY KEY (station_id, stat_date)
+) ENGINE=InnoDB;
+
+CREATE TABLE flows_stats_hourly (
+  src_station_id  VARCHAR(32) NOT NULL,
+  dst_station_id  VARCHAR(32) NOT NULL,
+  stat_date       DATE        NOT NULL,  -- partition column
+  hour_00 … hour_23  INT NULL DEFAULT 0,   -- 24 columns, one per hour
+  PRIMARY KEY (src_station_id, dst_station_id, stat_date)
+) ENGINE=InnoDB;
+
+CREATE TABLE station_stats_monthly (
+  station_id  VARCHAR(32) NOT NULL,
+  stat_date   DATE        NOT NULL,
+  count       INT NULL DEFAULT 0,
+  PRIMARY KEY (station_id, stat_date)
+) ENGINE=InnoDB;
+
+CREATE TABLE flows_stats_monthly (
+  src_station_id  VARCHAR(32) NOT NULL,
+  dst_station_id  VARCHAR(32) NOT NULL,
+  stat_date       DATE        NOT NULL,
+  count           INT NULL DEFAULT 0,
+  PRIMARY KEY (src_station_id, dst_station_id, stat_date)
+) ENGINE=InnoDB;
+```
+
+**Table that must already exist** (`ISTB1.ISTB2`, from the comment in `LogProcessActor.scala`).
+
+| Column | Type | Key | Filled from |
+|---|---|---|---|
+| `SensorId` | `int(3)` | Primary | `sensorID` |
+| `Mac` | `varchar(32)` | Primary | `deviceID` |
+| `Rssi` | `tinyint(3)` | | `power` |
+| `TimeNow` | `datetime` | Primary | `datetime` |
+
+### 5.10 Functional programming in the code
+
+| Technique | Where | What it does |
+|---|---|---|
+| Immutable `case class`es for messages and rows | `messages/Messages.scala`, `common/DBRecords.scala` | Kafka records (`DeviceRecord`), filtered records (`FilteredDeviceRecord`) and database rows (`DBDeviceRecord`) are separate immutable types |
+| `Either` for failure | `decode[DeviceRecord](body) match { case Right(..) / case Left(..) }` | A record that cannot be decoded is logged and skipped without an exception |
+| `Option` for "no row" | `getDBRecord(conn, record): Option[DBDeviceRecord]` | The rule table of section 5.3 starts as one pattern match on `Some(dbRecord)` / `None` |
+| Pattern matching in `receive` | `ConsumerActor`, `LogProcessActor`, `DailyScheduleActor` | Each actor is a function from a message to an action |
+
+```scala
+// ConsumerActor: the first branch of the visit / flow rules
+getDBRecord(conn, record) match {
+  case Some(dbRecord) => // same station or different station -> update statistics
+  case None           => // first detection today -> register the device, visit +1
+}
+```
+
+The snippet is condensed from the code. The database code itself is imperative JDBC — prepared statements, an early `return` in `getDBRecord`, and a mutable buffer of log records in `LogProcessActor` — and the read-then-update sequence is not wrapped in a transaction (section 5.8, item 3).
