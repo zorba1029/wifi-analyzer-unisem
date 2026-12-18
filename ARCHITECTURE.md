@@ -14,6 +14,8 @@
 
 This project was developed as a PoC/trial and was never used commercially. The Wi-Fi data that the sensors collected from nearby smartphones covered fewer than half of the smartphones actually present. The algorithm that computes visits and flows was useful, but the Wi-Fi sensors could not collect data at a sufficient and valid level.
 
+The project was first started in Java, in a hurry. Later, when there was more time, it was developed again in Scala. For that reason some Java-style code remains in the Scala sources as a legacy: `null` checks, exception handling with `try`/`catch`, and imperative JDBC code. The parts added later, such as JSON decoding into `Either` and message fields declared as `Option`, are closer to idiomatic Scala.
+
 ## 1. Summary
 
 The system collects the devices (MAC addresses) detected by Wi-Fi sensors installed at Metrobus stations, computes the number of visitors per station per hour and the number of movements between stations, and stores the results in a database. Data flows in one direction: `sensor → http-receiver → Kafka → collector → Kafka → analyzer → DB`.
@@ -379,3 +381,5 @@ getDBRecord(conn, record) match {
 ```
 
 The snippet is condensed from the code. The database code itself is imperative JDBC — prepared statements, an early `return` in `getDBRecord`, and a mutable buffer of log records in `LogProcessActor` — and the read-then-update sequence is not wrapped in a transaction (section 5.8, item 3).
+
+**Why these parts remain.** They are a legacy of the first version, which was written in Java before the project was developed again in Scala (see "Project background"). The code was converted step by step, so the newer a part is, the more functional its style. A comment in `Messages.scala`, "2018/5/25, modified DeviceRecord class to case class", records one step of that conversion.

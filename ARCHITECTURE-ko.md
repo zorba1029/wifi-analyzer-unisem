@@ -14,6 +14,8 @@ English: [ARCHITECTURE.md](ARCHITECTURE.md)
 
 이 프로젝트는 PoC/Trial 목적으로 개발되었으며 상용으로 사용되지는 않았다. 센서가 수집한 주변 스마트폰의 WiFi 데이터가 실제 스마트폰 수의 1/2에도 미치지 못했기 때문이다. 방문·이동을 계산하는 알고리즘은 유용했으나, WiFi 센서가 충분하고 유효한 수준의 데이터를 수집하지 못했다.
 
+이 프로젝트는 처음에 Java로 급하게 시작했고, 이후 여유가 생겼을 때 Scala로 다시 개발했다. 그래서 Scala 소스에는 Java 방식의 코드가 레거시로 남아 있다. `null` 검사, `try`/`catch`를 사용한 예외 처리, 명령형 JDBC 코드가 그렇다. 나중에 추가한 부분, 예를 들어 JSON을 `Either`로 디코딩하는 코드와 `Option`으로 선언한 메시지 필드는 Scala다운 방식에 더 가깝다.
+
 ## 1. 요약
 
 이 시스템은 메트로버스 역에 설치된 WiFi 센서가 감지한 단말(MAC)을 수집하여, 역별 시간대별 방문자 수와 역 간 이동량을 계산해 DB에 저장한다. 데이터는 `센서 → http-receiver → Kafka → collector → Kafka → analyzer → DB` 순서로 한 방향으로 흐른다.
@@ -379,3 +381,5 @@ getDBRecord(conn, record) match {
 ```
 
 위 코드는 실제 코드를 줄여 쓴 것이다. DB를 다루는 코드 자체는 명령형 JDBC이다. PreparedStatement를 직접 쓰고, `getDBRecord`에는 조기 `return`이 있으며, `LogProcessActor`는 로그 레코드를 변경 가능한 버퍼에 모은다. 조회 후 갱신하는 순서도 트랜잭션으로 묶여 있지 않다(5.8절 3번).
+
+**이런 부분이 남은 이유.** 이 프로젝트를 Scala로 다시 개발하기 전, Java로 작성한 첫 버전의 레거시이다("프로젝트 배경" 참조). 코드를 단계적으로 옮겼기 때문에, 나중에 작성한 부분일수록 함수형에 가깝다. `Messages.scala`의 주석 "2018/5/25, modified DeviceRecord class to case class"는 그 전환의 한 단계를 기록한 것이다.

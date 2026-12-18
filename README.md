@@ -52,6 +52,7 @@ I believe that programming with Kafka is a very large structural and design chan
 - A record that cannot be decoded is an `Either` (`Left`) that is logged and skipped, not an exception.
 - "No row for this device today" is an `Option`, and the visit / flow rules start as one pattern match on `Some` / `None`.
 - The database code itself is imperative JDBC.
+- The imperative parts are a legacy of the first version, which was written in Java before the project was developed again in Scala.
 
 Details and code are in [ARCHITECTURE.md](ARCHITECTURE.md), section 5.10.
 
