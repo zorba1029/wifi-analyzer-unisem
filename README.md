@@ -1,5 +1,9 @@
 # analyzer
 
+![Overall system architecture](docs/images/architecture.svg)
+
+*Overall system architecture — this project is highlighted.*
+
 Final stage of the Istanbul Metrobus Wi-Fi passenger-flow system. It consumes the two topics produced by collector-stations, computes hourly visit counts per station and hourly flow counts between stations, stores the raw detection log, and maintains the result tables in MySQL/MariaDB.
 
 한국어: [README-ko.md](README-ko.md)

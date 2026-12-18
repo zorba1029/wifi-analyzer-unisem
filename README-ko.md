@@ -1,5 +1,9 @@
 # analyzer
 
+![시스템 전체 아키텍처](docs/images/architecture-ko.svg)
+
+*시스템 전체 아키텍처 — 이 프로젝트를 강조 표시했다.*
+
 이스탄불 메트로버스 WiFi 승객 흐름 분석 시스템의 마지막 단계이다. collector-stations가 내보낸 두 토픽을 소비하여 역별 시간대 방문 수와 역 간 시간대 이동 수를 계산하고, 감지 원본 로그를 적재하며, MySQL/MariaDB의 결과 테이블을 관리한다.
 
 English: [README.md](README.md)
